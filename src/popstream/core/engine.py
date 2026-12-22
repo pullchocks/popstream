@@ -174,6 +174,12 @@ class Engine(QObject):
         if self.device is not None:
             self.device.set_brightness(self.profile.brightness)
         self._appear_visible()
+        try:
+            from popstream.plugins.audio import schedule_launch_route
+
+            schedule_launch_route()
+        except Exception:
+            self.log("Audio route was not re-applied")
         self.profile_changed.emit()
         self.page_changed.emit()
         self.selection_changed.emit(self.selected_key)

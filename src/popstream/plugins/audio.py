@@ -54,7 +54,7 @@ def _run_bin(name: str, *args: str) -> tuple[int, str]:
     # pactl/wpctl block inside the kernel while the Wave:3 control transfer
     # is stuck. Once one of them misses its deadline, further calls from a
     # key or a timer would freeze the deck for the whole timeout.
-    if name in {"pactl", "wpctl"} and _pulse_clients_paused():
+    if name in {"pactl", "wpctl", "amixer"} and _pulse_clients_paused():
         return 1, ""
     binary = shutil.which(name)
     if not binary:
@@ -75,7 +75,7 @@ def _run_bin(name: str, *args: str) -> tuple[int, str]:
         # A stuck PipeWire client can ignore the wait after SIGKILL while a
         # USB device is wedged. Do not sit on the caller after the deadline.
         _kill_proc(proc)
-        if name in {"pactl", "wpctl"}:
+        if name in {"pactl", "wpctl", "amixer"}:
             _pause_pulse_clients()
         return 1, ""
     return proc.returncode, (out or "").strip()
@@ -83,10 +83,6 @@ def _run_bin(name: str, *args: str) -> tuple[int, str]:
 
 def _pactl(*args: str) -> tuple[int, str]:
     return _run_bin("pactl", *args)
-
-
-def _amixer(*args: str) -> tuple[int, str]:
-    return _run_bin("amixer", *args)
 
 
 def _wpctl(*args: str) -> tuple[int, str]:
@@ -118,7 +114,7 @@ def _json_list(kind: str) -> list[dict[str, Any]]:
 
 
 _ENDPOINT_TAIL = re.compile(
-    r"\.(?:analog-[^.]+|pro-(?:output|input)-\d+|hdmi-stereo(?:-\d+)?|iec958-stereo)$"
+    r"\.(?:analog-[^.]+|pro-(?:output|input)-\d+|mono-fallback|hdmi-stereo(?:-\d+)?|iec958-stereo)$"
 )
 _SNAP_TTL = 0.8
 _SNAP: dict[str, Any] | None = None
@@ -135,6 +131,15 @@ def _cache_only() -> bool:
 
 class _AudioHub(QObject):
     updated = Signal()
+    invoke = Signal(object)
+
+
+def _run_on_deck(fn: object) -> None:
+    try:
+        if callable(fn):
+            fn()
+    except Exception:
+        return
 
 
 def _hub() -> _AudioHub:
@@ -142,6 +147,7 @@ def _hub() -> _AudioHub:
     if _HUB is None:
         _HUB = _AudioHub()
         _HUB.updated.connect(_LiveAction._paint_cached)
+        _HUB.invoke.connect(_run_on_deck)
     return _HUB
 
 
@@ -190,19 +196,22 @@ def _pulse_known() -> bool:
 def _collect_snapshot() -> dict[str, Any] | None:
     if _pulse_clients_paused():
         return None
-    started = time.monotonic()
     sinks = _json_list("sinks")
-    # A wedged PipeWire client sits for the whole timeout. Stop after that
-    # first miss so the poll does not queue more clients that cannot be reaped,
-    # and do not publish the miss as "no devices".
-    if not sinks and time.monotonic() - started > 0.4:
+    # A miss is not an empty device list, even when pactl fails immediately.
+    # Publishing it would wipe the last good route and make the next key
+    # treat the headset or the motherboard jack as the only device left.
+    if not sinks or _pulse_clients_paused():
+        _pause_pulse_clients()
+        return None
+    sources = _json_list("sources")
+    if not sources or _pulse_clients_paused():
         _pause_pulse_clients()
         return None
     return {
         "at": time.monotonic(),
         "ok": True,
         "sinks": sinks,
-        "sources": _json_list("sources"),
+        "sources": sources,
         "sink_inputs": _json_list("sink-inputs"),
         "source_outputs": _json_list("source-outputs"),
         "default_sink": _pactl("get-default-sink")[1],
@@ -275,6 +284,11 @@ HUSH_SOURCE_NAMES = {"hush.source"}
 HUSH_CAPTURE_NAME = "hush.capture"
 _PENDING_EQFX_PRESET = ""
 _PENDING_OUTPUT = ""
+_launch_scheduled = False
+_launch_lock = threading.Lock()
+# "" unknown, "ok" Hush is on the Wave card, "fail" the mic route did not stick.
+_route_mic = ""
+MOTHERBOARD_INPUT = "alsa_input.pci-0000_00_1f.3.analog-stereo"
 
 
 def _is_eqfx_sink(name: str, desc: str = "") -> bool:
@@ -360,6 +374,397 @@ def _eqfx_sink_name() -> str:
         if _is_eqfx_sink(name, desc):
             return name
     return ""
+
+
+def _port_suffix(port: str) -> str:
+    base = port.rsplit(":", 1)[-1]
+    if "_" not in base:
+        return base
+    return base.rsplit("_", 1)[-1]
+
+
+def pair_ports(sources: list[str], dests: list[str]) -> list[tuple[str, str]]:
+    """Match output_FL to playback_FL. A single destination fans out to every source."""
+    table = {_port_suffix(port): port for port in dests}
+    pairs: list[tuple[str, str]] = []
+    for src in sources:
+        dst = table.get(_port_suffix(src))
+        if dst is None and len(dests) == 1:
+            dst = dests[0]
+        if dst:
+            pairs.append((src, dst))
+    return pairs
+
+
+def _link_targets(link_text: str, source: str) -> list[str]:
+    dests: list[str] = []
+    current = ""
+    for raw in link_text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("|<-"):
+            continue
+        if line.startswith("|->"):
+            if current == source:
+                parts = line.split(None, 1)
+                if len(parts) == 2:
+                    dests.append(parts[1].strip())
+            continue
+        current = line
+    return dests
+
+
+def _pw_lines(*args: str) -> list[str]:
+    code, out = _run_bin("pw-link", *args)
+    if code != 0 or not out:
+        return []
+    return [line.strip() for line in out.splitlines() if line.strip()]
+
+
+def _eqfx_output_ports(lines: list[str]) -> list[str]:
+    ports: list[str] = []
+    for line in lines:
+        node = line.split(":", 1)[0]
+        if node in EQFX_PLAYBACK_NAMES and ":output_" in line:
+            ports.append(line)
+    return ports
+
+
+def eqfx_relink_commands(
+    output_ports: list[str], input_ports: list[str], link_text: str
+) -> list[tuple[str, ...]]:
+    """pw-link args that point eqFX playback at input_ports without touching the default sink."""
+    commands: list[tuple[str, ...]] = []
+    pairs = pair_ports(output_ports, input_ports)
+    for src, dst in pairs:
+        current = _link_targets(link_text, src)
+        for old in current:
+            if old != dst:
+                commands.append(("-d", src, old))
+        if dst not in current:
+            commands.append((src, dst))
+    return commands
+
+
+def _relink_eqfx_playback(hardware: str) -> bool:
+    """Move eqfx.playback onto a hardware sink. pactl is not required."""
+    if not hardware or _is_eqfx_sink(hardware):
+        return False
+    outputs = _eqfx_output_ports(_pw_lines("-o"))
+    inputs = [
+        line
+        for line in _pw_lines("-i")
+        if line.startswith(f"{hardware}:") and ":playback_" in line
+    ]
+    if not outputs or not inputs:
+        return False
+    link_text = "\n".join(_pw_lines("-l"))
+    commands = eqfx_relink_commands(outputs, inputs, link_text)
+    for args in commands:
+        code, _ = _run_bin("pw-link", *args)
+        if code != 0 and args[:1] != ("-d",):
+            return False
+    return True
+
+
+def _is_motherboard_input(name: str) -> bool:
+    return bool(name) and (
+        name == MOTHERBOARD_INPUT or name.startswith("alsa_input.pci-0000_00_1f.3")
+    )
+
+
+def _route_path() -> Path:
+    from popstream.core.store import data_dir
+
+    return data_dir() / "system-route.json"
+
+
+def _load_route() -> dict[str, str]:
+    try:
+        raw = json.loads(_route_path().read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    return {
+        "output": str(raw.get("output") or "").strip(),
+        "input": str(raw.get("input") or "").strip(),
+    }
+
+
+def _remember_route(*, output: str = "", mic: str = "") -> None:
+    """Remember the last hardware route. A miss must not blank a saved device."""
+    current = _load_route()
+    if output and not _is_eqfx_sink(output):
+        current["output"] = output
+    if mic and not _is_motherboard_input(mic) and not _is_hush_source(mic):
+        current["input"] = mic
+    if not current.get("output") and not current.get("input"):
+        return
+    try:
+        path = _route_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps(
+                {"output": current.get("output", ""), "input": current.get("input", "")},
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+    except OSError:
+        return
+
+
+def _inbound_links(link_text: str, dest: str) -> list[str]:
+    found: list[str] = []
+    current = ""
+    for raw in link_text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("|->"):
+            continue
+        if line.startswith("|<-"):
+            if current == dest:
+                parts = line.split(None, 1)
+                if len(parts) == 2:
+                    found.append(parts[1].strip())
+            continue
+        current = line
+    return found
+
+
+def hush_relink_commands(
+    capture_ports: list[str], hush_inputs: list[str], link_text: str
+) -> list[tuple[str, ...]]:
+    """pw-link args that point hush.capture at the Wave card and nowhere else."""
+    commands: list[tuple[str, ...]] = []
+    for src, dst in pair_ports(capture_ports, hush_inputs):
+        current = _inbound_links(link_text, dst)
+        for old in current:
+            if old != src:
+                commands.append(("-d", old, dst))
+        if src not in current:
+            commands.append((src, dst))
+    return commands
+
+
+def _capture_ports(lines: list[str], hardware: str) -> list[str]:
+    """Capture ports for this card only. Never a different card's microphone."""
+
+    def ports_of(node: str) -> list[str]:
+        return [line for line in lines if line.startswith(f"{node}:") and ":capture_" in line]
+
+    exact = ports_of(hardware)
+    if exact:
+        return exact
+    key = card_key(hardware)
+    if not key:
+        return []
+    nodes: list[str] = []
+    for line in lines:
+        node = line.split(":", 1)[0]
+        if ":capture_" not in line or node.endswith(".monitor") or card_key(node) != key:
+            continue
+        if node not in nodes:
+            nodes.append(node)
+    if not nodes:
+        return []
+    preferred = [
+        node
+        for node in nodes
+        if "mono-fallback" in node or ".analog-" in node or ".mono-" in node
+    ]
+    return ports_of(preferred[0] if preferred else nodes[0])
+
+
+def _relink_hush_capture(hardware: str) -> bool:
+    """Point hush.capture at the Wave card. Leave the graph alone if that node is absent."""
+    if not hardware or _is_hush_source(hardware) or _is_motherboard_input(hardware):
+        return False
+    outputs = _capture_ports(_pw_lines("-o"), hardware)
+    inputs = [
+        line
+        for line in _pw_lines("-i")
+        if line.startswith(f"{HUSH_CAPTURE_NAME}:") and ":input_" in line
+    ]
+    if not outputs or not inputs:
+        return False
+    link_text = "\n".join(_pw_lines("-l"))
+    for args in hush_relink_commands(outputs, inputs, link_text):
+        code, _ = _run_bin("pw-link", *args)
+        if code != 0 and args[:1] != ("-d",):
+            return False
+    return True
+
+
+def _linked_playback_name() -> str:
+    outputs = _eqfx_output_ports(_pw_lines("-o"))
+    if not outputs:
+        return ""
+    text = "\n".join(_pw_lines("-l"))
+    for src in outputs:
+        for dest in _link_targets(text, src):
+            node = dest.split(":", 1)[0]
+            if node and not _is_eqfx_sink(node):
+                return node
+    return ""
+
+
+def capture_pointer_stuck() -> bool | None:
+    """True when the Wave:3 capture PCM is open and its pointer has not moved.
+
+    None means the card is not readable. A stuck pointer cannot be repaired
+    by switching devices or relaunching PopStream.
+    """
+    root = Path("/proc/asound")
+    if not root.is_dir():
+        return None
+    for card in sorted(root.glob("card[0-9]*")):
+        try:
+            ident = (card / "id").read_text(encoding="utf-8").strip()
+        except OSError:
+            continue
+        if "Wave" not in ident:
+            continue
+        saw = False
+        for status in sorted(card.glob("pcm*c/sub*/status")):
+            try:
+                text = status.read_text(encoding="utf-8")
+            except OSError:
+                continue
+            saw = True
+            if text.strip() == "closed" or text.startswith("closed"):
+                continue
+            hw = re.search(r"hw_ptr\s*:\s*(\d+)", text)
+            if hw is None:
+                continue
+            if "SETUP" in text and hw.group(1) == "0":
+                return True
+            if hw.group(1) != "0":
+                return False
+        if saw:
+            return False
+    return None
+
+
+def profile_fix_mic_device(root: Path | None = None) -> str:
+    """Read the Fix Mic key's device. Does not write the profile."""
+    if root is None:
+        from popstream.core.store import profiles_dir
+
+        root = profiles_dir()
+    candidates: list[str] = []
+    try:
+        files = sorted(root.glob("*.json"))
+    except OSError:
+        return ""
+    for path in files:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        pages = data.get("pages") if isinstance(data, dict) else None
+        if not isinstance(pages, list):
+            continue
+        for page in pages:
+            if not isinstance(page, dict):
+                continue
+            buttons = page.get("buttons")
+            if not isinstance(buttons, list):
+                continue
+            for button in buttons:
+                if not isinstance(button, dict) or button.get("actionId") != "fix-mic":
+                    continue
+                settings = button.get("settings") if isinstance(button.get("settings"), dict) else {}
+                device = str(settings.get("device") or "").strip()
+                if device and not _is_motherboard_input(device):
+                    candidates.append(device)
+    wave = [device for device in candidates if "Wave_3" in device or "Elgato_Wave" in device]
+    return (wave or candidates or [""])[0]
+
+
+def launch_microphone() -> str:
+    """The hardware mic PopStream owns. The motherboard jack is never a substitute."""
+    profile = profile_fix_mic_device()
+    if profile:
+        return profile
+    saved = _load_route().get("input") or ""
+    if saved and not _is_motherboard_input(saved):
+        return saved
+    return ""
+
+
+def _hush_source_visible(lines: list[str] | None = None) -> bool:
+    ports = lines if lines is not None else _pw_lines("-o")
+    return any(line.startswith("hush.source:") for line in ports)
+
+
+def _apply_output(name: str) -> bool:
+    """Retarget eqfx.playback only. The default sink stays eqfx.sink."""
+    if not name or _is_eqfx_sink(name):
+        return False
+    if not _relink_eqfx_playback(name):
+        return False
+    _remember_route(output=name)
+    _write_wanted_output(name)
+    if not _pulse_clients_paused():
+        _pactl("set-default-sink", "eqfx.sink")
+    _invalidate_snap()
+    return True
+
+
+def _reassert_microphone(target: str, remember: str = "") -> bool:
+    """Attach Hush to the Wave card and keep programs on hush.source.
+
+    A missing node or a stuck PCM returns failure without selecting the
+    motherboard jack and without suspending the source.
+    """
+    global _route_mic
+    remember = (remember or target).strip()
+    target = target.strip()
+    if (
+        not target
+        or _is_motherboard_input(target)
+        or _is_motherboard_input(remember)
+        or _is_hush_source(target)
+    ):
+        _route_mic = "fail"
+        return False
+    linked = _relink_hush_capture(target)
+    _remember_route(mic=remember)
+    if not _pulse_clients_paused() and _hush_source_visible():
+        _pactl("set-default-source", "hush.source")
+    stuck = capture_pointer_stuck() is True
+    _route_mic = "ok" if linked and not stuck else "fail"
+    _invalidate_snap()
+    return bool(linked) and not stuck
+
+
+def apply_launch_route() -> None:
+    """Re-apply the system route after PopStream starts. One attempt, off the deck."""
+    try:
+        mic = launch_microphone()
+        if mic:
+            _reassert_microphone(mic, remember=mic)
+        output = _load_route().get("output") or ""
+        if output and not _is_eqfx_sink(output):
+            _apply_output(output)
+            return
+        linked = _linked_playback_name()
+        if linked and not _is_eqfx_sink(linked):
+            _remember_route(output=linked)
+            if not _pulse_clients_paused():
+                _pactl("set-default-sink", "eqfx.sink")
+    except Exception:
+        return
+
+
+def schedule_launch_route() -> None:
+    global _launch_scheduled
+    with _launch_lock:
+        if _launch_scheduled:
+            return
+        _launch_scheduled = True
+    threading.Thread(target=apply_launch_route, name="popstream-route", daemon=True).start()
 
 
 def _write_wanted_output(name: str) -> None:
@@ -556,34 +961,15 @@ def _move_eqfx_playback(hardware: str) -> bool:
 
 
 def set_default_sink(name: str) -> bool:
-    global _PENDING_OUTPUT
+    """A70 / Leviathan keys retarget eqFX's playback port and leave the default sink alone.
+
+    If eqfx.playback is not in the graph, this fails closed. It does not point
+    the default sink at the headset or move every stream onto the raw device.
+    """
     name = pick_live_name("sink", name) or name
-    eq = _eqfx_sink_name()
-    if eq and name and not _is_eqfx_sink(name):
-        leaving = active_output_sink()
-        leaving_vol = None
-        if leaving and leaving != name:
-            leaving_vol = _volume_of(leaving)
-            _remember_hw_volume(leaving)
-        if not _restore_hw_volume(name) and leaving_vol is not None:
-            _pactl("set-sink-volume", name, f"{leaving_vol}%")
-            _remember_hw_volume(name)
-        _write_wanted_output(name)
-        moved = _move_eqfx_playback(name)
-        _pactl("set-default-sink", eq)
-        _invalidate_snap()
-        return moved or True
-    code, _ = _pactl("set-default-sink", name)
-    _invalidate_snap()
-    if code != 0:
+    if not name or _is_eqfx_sink(name):
         return False
-    _PENDING_OUTPUT = name
-    _, rows = _pactl("list", "short", "sink-inputs")
-    for line in rows.splitlines():
-        parts = line.split()
-        if parts:
-            _pactl("move-sink-input", parts[0], name)
-    return True
+    return _apply_output(name)
 
 
 def set_default_source(name: str) -> bool:
@@ -625,36 +1011,21 @@ def _source_volume(name: str, entry: dict[str, Any] | None = None) -> int:
 
 
 def fix_microphone(settings: dict[str, Any]) -> bool:
-    """Re-assert mic default, unmute Pulse/WirePlumber/ALSA, reattach capture clients.
+    """Re-assert the Wave:3 as Hush's hardware input.
 
-    Helps Proton/Wine games that keep a stale or muted capture after Set Input.
+    Programs keep hush.source. A timed-out listing is not "device missing"
+    and must not select the motherboard jack. A stuck Wave pointer is a
+    failure, not a reason to switch microphones.
     """
-    wanted = str(settings.get("device") or "").strip() or default_source()
-    name = pick_live_name("source", wanted) if wanted else ""
-    if not name:
+    wanted = str(settings.get("device") or "").strip() or launch_microphone()
+    if not wanted or _is_motherboard_input(wanted):
         return False
-    _invalidate_snap()
-    entry = _find_device("source", name)
-    set_endpoint_mute("source", name, entry, False)
-    raise_if_silent = bool(settings.get("raise_if_silent", True))
-    if raise_if_silent and _source_volume(name, entry) <= 0:
-        _pactl("set-source-volume", name, "100%")
-    if not set_default_source(name):
-        return False
-    if bool(settings.get("kick_source")):
-        _pactl("suspend-source", name, "1")
-        time.sleep(0.15)
-        _pactl("suspend-source", name, "0")
-    time.sleep(0.2)
-    _invalidate_snap()
-    name = pick_live_name("source", name) or name
-    _move_source_outputs(name)
-    _invalidate_snap()
-    current = default_source()
-    entry = _find_device("source", name)
-    ok = bool(current) and (current == name or same_card(current, name))
-    ok = ok and not endpoint_muted("source", name, entry)
-    return ok
+    target = wanted
+    if _pulse_known():
+        live = pick_live_name("source", wanted)
+        if live and same_card(live, wanted):
+            target = live
+    return _reassert_microphone(target, remember=wanted)
 
 
 def _percent_from_volume(volume: Any) -> int | None:
@@ -699,19 +1070,6 @@ def _source_muted(target: str) -> bool:
     return _pulse_muted("source", target)
 
 
-_MIXER_HEAD = re.compile(r"Simple mixer control '([^']+)',(\d+)")
-
-
-def _alsa_card(entry: dict[str, Any] | None) -> str | None:
-    if not entry:
-        return None
-    props = entry.get("properties") if isinstance(entry.get("properties"), dict) else {}
-    card = props.get("alsa.card")
-    if card is None or str(card) == "":
-        return None
-    return str(card)
-
-
 def _node_id(entry: dict[str, Any] | None) -> str | None:
     if not entry:
         return None
@@ -722,68 +1080,6 @@ def _node_id(entry: dict[str, Any] | None) -> str | None:
     return str(oid)
 
 
-def _capture_switch_ids(amixer_text: str) -> list[str]:
-    ids: list[str] = []
-    for block in re.split(r"(?=Simple mixer control )", amixer_text):
-        if "cswitch" not in block:
-            continue
-        head = _MIXER_HEAD.search(block)
-        if head is None:
-            continue
-        has_capture = False
-        for line in block.splitlines():
-            if "Capture" not in line:
-                continue
-            flags = re.findall(r"\[([^\]]+)\]", line)
-            if flags and flags[-1] in {"on", "off"}:
-                has_capture = True
-                break
-        if has_capture:
-            ids.append(f"{head.group(1)},{head.group(2)}")
-    mic = [item for item in ids if item.lower().startswith("mic,")]
-    return mic or ids
-
-
-def _alsa_capture_muted(card: str) -> bool | None:
-    code, out = _amixer("-c", card)
-    if code != 0 or not out:
-        return None
-    ids = _capture_switch_ids(out)
-    if not ids:
-        return None
-    muted = False
-    for block in re.split(r"(?=Simple mixer control )", out):
-        head = _MIXER_HEAD.search(block)
-        if head is None:
-            continue
-        ident = f"{head.group(1)},{head.group(2)}"
-        if ident not in ids:
-            continue
-        for line in block.splitlines():
-            if "Capture" not in line:
-                continue
-            flags = re.findall(r"\[([^\]]+)\]", line)
-            if flags and flags[-1] == "off":
-                muted = True
-    return muted
-
-
-def _set_alsa_capture(card: str, muted: bool) -> bool:
-    code, out = _amixer("-c", card)
-    if code != 0:
-        return False
-    ids = _capture_switch_ids(out)
-    if not ids:
-        return False
-    verb = "nocap" if muted else "cap"
-    ok = False
-    for ident in ids:
-        set_code, _ = _amixer("-c", card, "sset", ident, verb)
-        if set_code == 0:
-            ok = True
-    return ok
-
-
 def _wpctl_muted(node_id: str) -> bool | None:
     code, out = _wpctl("get-volume", node_id)
     if code != 0 or not out:
@@ -791,29 +1087,39 @@ def _wpctl_muted(node_id: str) -> bool | None:
     return "muted" in out.lower()
 
 
+def _wave_card_id() -> str | None:
+    root = Path("/proc/asound")
+    if not root.is_dir():
+        return None
+    for card in sorted(root.glob("card[0-9]*")):
+        try:
+            ident = (card / "id").read_text(encoding="utf-8").strip()
+        except OSError:
+            continue
+        if ident == "Wave3" or "Wave" in ident:
+            return ident
+    return None
+
+
+def _set_wave_hardware_mute(muted: bool) -> bool:
+    """One capture-switch write. A timer must not call this; it is a USB control."""
+    card = _wave_card_id()
+    if not card:
+        return False
+    code, _ = _run_bin("amixer", "-c", card, "sset", "Mic", "nocap" if muted else "cap")
+    return code == 0
+
+
 def endpoint_muted(kind: str, name: str, entry: dict[str, Any] | None) -> bool:
+    """Pulse mute. The Wave capture switch is written only when the key is pressed."""
     desc = str((entry or {}).get("description") or "")
     if kind == "source" and _is_hush_source(name, desc):
         return _hush_chain_muted()
     if entry is not None and "mute" in entry:
-        if bool(entry.get("mute")):
-            return True
-        if kind == "sink":
-            return False
-    elif name:
-        pulse = _muted(name) if kind == "sink" else _source_muted(name)
-        if pulse:
-            return True
-    if kind != "source":
+        return bool(entry.get("mute"))
+    if not name:
         return False
-    card = _alsa_card(entry)
-    alsa = _snapshot().setdefault("alsa_cap", {})
-    if card:
-        if card not in alsa and not _cache_only():
-            alsa[card] = _alsa_capture_muted(card)
-        if alsa.get(card) is True:
-            return True
-    return False
+    return _muted(name) if kind == "sink" else _source_muted(name)
 
 
 def set_endpoint_mute(kind: str, name: str, entry: dict[str, Any] | None, muted: bool) -> bool:
@@ -836,11 +1142,10 @@ def _mute_device(kind: str, name: str, entry: dict[str, Any] | None, muted: bool
     node = _node_id(entry)
     if node:
         _wpctl("set-mute", node, flag)
-    if kind == "source":
-        card = _alsa_card(entry)
-        if card:
-            _set_alsa_capture(card, muted)
-    return code == 0 or (
+    hardware = False
+    if kind != "sink" and ("Wave_3" in name or "Elgato_Wave" in name):
+        hardware = _set_wave_hardware_mute(muted)
+    return code == 0 or hardware or (
         (_muted(name) if kind == "sink" else _source_muted(name)) is muted
     )
 
@@ -896,18 +1201,7 @@ def _hush_chain_muted() -> bool:
     hardware = _hush_hardware_name()
     if not hardware:
         return False
-    entry = _find_device("source", hardware)
-    pulse = _source_muted(hardware)
-    if pulse:
-        return True
-    card = _alsa_card(entry)
-    if card:
-        alsa = _snapshot().setdefault("alsa_cap", {})
-        if card not in alsa and not _cache_only():
-            alsa[card] = _alsa_capture_muted(card)
-        if alsa.get(card) is True:
-            return True
-    return False
+    return _source_muted(hardware)
 
 
 def _set_hush_chain_mute(muted: bool) -> bool:
@@ -919,6 +1213,8 @@ def _set_hush_chain_mute(muted: bool) -> bool:
     if hardware:
         hw_entry = _find_device("source", hardware)
         ok = _mute_device("source", hardware, hw_entry, muted) or ok
+    elif _set_wave_hardware_mute(muted):
+        ok = True
     return ok
 
 
@@ -1063,7 +1359,7 @@ def _device_label(kind: str, name: str, items: list[tuple[str, str]], settings: 
     return "Output" if kind == "sink" else "Mic"
 
 
-def paint_endpoint(ctx: ActionContext, kind: str, mode: str = "switch") -> None:
+def paint_endpoint(ctx: ActionContext, kind: str, mode: str = "switch", *, show_title: bool = True) -> None:
     settings = ctx.settings
     target = sink_target(settings) if kind == "sink" else source_target(settings)
     items = list_sinks() if kind == "sink" else list_sources()
@@ -1075,26 +1371,32 @@ def paint_endpoint(ctx: ActionContext, kind: str, mode: str = "switch") -> None:
     muted = endpoint_muted(kind, name, entry) if name else True
     current = default_sink() if kind == "sink" else default_source()
 
+    def put_title(value: str | None) -> None:
+        # set_title paints the key immediately. Callers that publish their own
+        # label must skip this, or the deck flashes both strings every tick.
+        if show_title:
+            ctx.set_title(value)
+
     if not available and not _pulse_known():
         # Pulse did not answer. The device is not known to be unplugged or muted.
         ctx.set_state("")
         if ctx.slot_title.strip():
-            ctx.set_title(None)
+            put_title(None)
         else:
-            ctx.set_title(_device_label(kind, chosen or name, items, settings) if (chosen or name) else ("Output" if kind == "sink" else "Mic"))
+            put_title(_device_label(kind, chosen or name, items, settings) if (chosen or name) else ("Output" if kind == "sink" else "Mic"))
         return
 
     if not available:
         ctx.set_state("danger")
         if ctx.slot_title.strip():
-            ctx.set_title(None)
+            put_title(None)
         else:
-            ctx.set_title(_device_label(kind, chosen or name, items, settings) if (chosen or name) else "OFF")
+            put_title(_device_label(kind, chosen or name, items, settings) if (chosen or name) else "OFF")
         return
 
     if mode in {"mute", "volume"} and muted:
         ctx.set_state("danger")
-        ctx.set_title("MUTE" if kind == "sink" else "MIC OFF")
+        put_title("MUTE" if kind == "sink" else "MIC OFF")
         return
 
     selected = active_output_sink() if kind == "sink" else current
@@ -1104,15 +1406,83 @@ def paint_endpoint(ctx: ActionContext, kind: str, mode: str = "switch") -> None:
     else:
         ctx.set_state("")
     if mode == "step":
-        ctx.set_title(None)
+        put_title(None)
     elif mode == "mute" and kind != "sink":
-        ctx.set_title("MIC ON")
+        put_title("MIC ON")
     elif mode in {"mute", "volume"}:
-        ctx.set_title(f"{_volume_of(name or target)}%")
+        put_title(f"{_volume_of(name or target)}%")
     elif ctx.slot_title.strip():
-        ctx.set_title(None)
+        put_title(None)
     else:
-        ctx.set_title(_device_label(kind, name, items, settings))
+        put_title(_device_label(kind, name, items, settings))
+
+
+def fix_mic_title(slot_title: str, device_label: str, live_label: str = "") -> str:
+    """One Fix Mic label.
+
+    A placed title is published as that exact string. A generated "Fix\\n…" line
+    is only for a key that has no title of its own. Publishing both on the same
+    tick flickers the face, because each set_title paints immediately.
+    """
+    placed = str(slot_title or "").strip()
+    if placed:
+        return placed
+    label = _short(str(device_label or live_label or "").strip())
+    return f"Fix\n{label}" if label else "Fix Mic"
+
+
+def fix_mic_status(settings: dict[str, Any], slot_title: str) -> tuple[str, str]:
+    """Return (title, state) for the Fix Mic face.
+
+    State is "ok", "danger", or "" (idle). Hush stays the default source, so
+    the Wave being absent from that default is not a failure. A missing Wave
+    node is. A Pulse listing that has not come back is idle, not a false fail.
+    """
+    title = fix_mic_title(slot_title, str(settings.get("device_label") or ""))
+    target = str(settings.get("device") or "").strip()
+    known = _pulse_known()
+    present = False
+    usable = bool(target) and not _is_motherboard_input(target) and not _is_hush_source(target)
+    if known and usable:
+        name = pick_live_name("source", target)
+        entry = _find_device("source", name) if name else None
+        present = entry is not None and _port_available(entry)
+    if not known:
+        state = "danger" if _route_mic == "fail" else ("ok" if _route_mic == "ok" else "")
+    elif usable and not present:
+        state = "danger"
+    elif _route_mic == "fail":
+        state = "danger"
+    elif present or _route_mic == "ok":
+        state = "ok"
+    else:
+        state = ""
+    return title, state
+
+
+def _fix_mic_mark(state: str, size: int = 144) -> QImage:
+    """Large OK / FAIL / IDLE word. The placed title is drawn over the bottom."""
+    image = QImage(size, size, QImage.Format.Format_ARGB32_Premultiplied)
+    image.fill(QColor("#161616"))
+    painter = QPainter(image)
+    try:
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        if state == "ok":
+            word, color = "OK", C.ok
+        elif state == "danger":
+            word, color = "FAIL", C.danger
+        else:
+            word, color = "IDLE", C.text
+        painter.setPen(QColor(color))
+        painter.setFont(ui_font(max(22, size // 5), QFont.Weight.Bold))
+        painter.drawText(
+            QRectF(0, size * 0.08, size, size * 0.48),
+            int(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter),
+            word,
+        )
+    finally:
+        painter.end()
+    return image
 
 
 class _LiveAction(Action):
@@ -1132,6 +1502,7 @@ class _LiveAction(Action):
             _LiveAction._shared.start(400)
         self._paint_one()
         _schedule_refresh()
+        schedule_launch_route()
 
     def will_disappear(self, ctx: ActionContext) -> None:
         if self in _LiveAction._listeners:
@@ -1403,22 +1774,32 @@ class SetOutputAction(_LiveAction):
 
     def key_down(self, ctx: ActionContext) -> None:
         sinks = list_sinks()
-        if not sinks:
-            ctx.show_alert()
-            self.update_visual(ctx)
-            return
-        chosen = ctx.settings.get("device") or ""
+        chosen = str(ctx.settings.get("device") or "")
         if not chosen:
+            if not sinks:
+                ctx.show_alert()
+                self.update_visual(ctx)
+                return
             names = [name for name, _ in sinks]
             current = active_output_sink()
-            nxt = names[(names.index(current) + 1) % len(names)] if current in names else names[0]
-            chosen = nxt
-        chosen = pick_live_name("sink", chosen)
-        if set_default_sink(chosen):
-            ctx.show_ok()
-        else:
-            ctx.show_alert()
-        _LiveAction._tick_all()
+            chosen = names[(names.index(current) + 1) % len(names)] if current in names else names[0]
+        chosen = pick_live_name("sink", chosen) or chosen
+        # pactl/pw-link run off the deck thread. A wedged client must not freeze the key.
+        hub = _hub()
+
+        def work() -> None:
+            ok = set_default_sink(chosen)
+
+            def finish() -> None:
+                if ok:
+                    ctx.show_ok()
+                else:
+                    ctx.show_alert()
+                _LiveAction._tick_all()
+
+            hub.invoke.emit(finish)
+
+        threading.Thread(target=work, name="popstream-output", daemon=True).start()
 
     def create_property_inspector(self, ctx: ActionContext, parent: QWidget) -> QWidget:
         return _DeviceInspector(ctx, "sink", parent)
@@ -1441,11 +1822,21 @@ class SetInputAction(_LiveAction):
             nxt = names[(names.index(current) + 1) % len(names)] if current in names else names[0]
             chosen = nxt
         chosen = pick_live_name("source", chosen)
-        if set_default_source(chosen):
-            ctx.show_ok()
-        else:
-            ctx.show_alert()
-        _LiveAction._tick_all()
+        hub = _hub()
+
+        def work() -> None:
+            ok = bool(chosen) and set_default_source(chosen)
+
+            def finish() -> None:
+                if ok:
+                    ctx.show_ok()
+                else:
+                    ctx.show_alert()
+                _LiveAction._tick_all()
+
+            hub.invoke.emit(finish)
+
+        threading.Thread(target=work, name="popstream-input", daemon=True).start()
 
     def create_property_inspector(self, ctx: ActionContext, parent: QWidget) -> QWidget:
         return _DeviceInspector(ctx, "source", parent)
@@ -1457,8 +1848,7 @@ class VolumeUpAction(_LiveAction):
 
     def key_down(self, ctx: ActionContext) -> None:
         step = int(ctx.settings.get("step", 5))
-        if not _set_output_volume(ctx.settings, f"+{step}%"):
-            ctx.show_alert()
+        _volume_off_deck(ctx, f"+{step}%")
 
     def create_property_inspector(self, ctx: ActionContext, parent: QWidget) -> QWidget:
         return _StepInspector(ctx, "sink", parent)
@@ -1470,8 +1860,7 @@ class VolumeDownAction(_LiveAction):
 
     def key_down(self, ctx: ActionContext) -> None:
         step = int(ctx.settings.get("step", 5))
-        if not _set_output_volume(ctx.settings, f"-{step}%"):
-            ctx.show_alert()
+        _volume_off_deck(ctx, f"-{step}%")
 
     def create_property_inspector(self, ctx: ActionContext, parent: QWidget) -> QWidget:
         return _StepInspector(ctx, "sink", parent)
@@ -1483,11 +1872,44 @@ class SetVolumeAction(_LiveAction):
 
     def key_down(self, ctx: ActionContext) -> None:
         level = int(ctx.settings.get("level", 50))
-        if not _set_output_volume(ctx.settings, f"{level}%"):
-            ctx.show_alert()
+        _volume_off_deck(ctx, f"{level}%")
 
     def create_property_inspector(self, ctx: ActionContext, parent: QWidget) -> QWidget:
         return _LevelInspector(ctx, parent)
+
+
+def _volume_off_deck(ctx: ActionContext, spec: str) -> None:
+    hub = _hub()
+    settings = dict(ctx.settings)
+
+    def work() -> None:
+        ok = _set_output_volume(settings, spec)
+
+        def finish() -> None:
+            if not ok:
+                ctx.show_alert()
+
+        hub.invoke.emit(finish)
+
+    threading.Thread(target=work, name="popstream-volume", daemon=True).start()
+
+
+def _toggle_mute_off_deck(ctx: ActionContext, kind: str) -> None:
+    """Mute off the deck thread. pactl blocks for the whole timeout when the Wave is wedged."""
+    hub = _hub()
+    settings = dict(ctx.settings)
+
+    def work() -> None:
+        ok = toggle_endpoint_mute(kind, settings)
+
+        def finish() -> None:
+            if not ok:
+                ctx.show_alert()
+            _LiveAction._tick_all()
+
+        hub.invoke.emit(finish)
+
+    threading.Thread(target=work, name="popstream-mute", daemon=True).start()
 
 
 class MuteAction(_LiveAction):
@@ -1495,9 +1917,7 @@ class MuteAction(_LiveAction):
         paint_endpoint(ctx, "sink", mode="mute")
 
     def key_down(self, ctx: ActionContext) -> None:
-        if not toggle_endpoint_mute("sink", ctx.settings):
-            ctx.show_alert()
-        _LiveAction._tick_all()
+        _toggle_mute_off_deck(ctx, "sink")
 
     def create_property_inspector(self, ctx: ActionContext, parent: QWidget) -> QWidget:
         return _DeviceInspector(ctx, "sink", parent)
@@ -1508,9 +1928,7 @@ class MuteMicAction(_LiveAction):
         paint_endpoint(ctx, "source", mode="mute")
 
     def key_down(self, ctx: ActionContext) -> None:
-        if not toggle_endpoint_mute("source", ctx.settings):
-            ctx.show_alert()
-        _LiveAction._tick_all()
+        _toggle_mute_off_deck(ctx, "source")
 
     def create_property_inspector(self, ctx: ActionContext, parent: QWidget) -> QWidget:
         return _DeviceInspector(ctx, "source", parent)
@@ -1569,21 +1987,43 @@ class _FixMicInspector(QWidget):
 
 
 class FixMicAction(_LiveAction):
+    def __init__(self) -> None:
+        super().__init__()
+        self._mark: str | None = None
+
     def update_visual(self, ctx: ActionContext) -> None:
-        paint_endpoint(ctx, "source", mode="switch")
-        label = str(ctx.settings.get("device_label") or "").strip()
-        if not label:
-            name = resolve_source(source_target(ctx.settings))
-            label = _device_label("source", name, list_sources(), ctx.settings)
-        ctx.set_title(f"Fix\n{_short(label)}" if label else "Fix Mic")
+        # One title string per tick. paint_endpoint would mark the key idle
+        # whenever Hush, not the Wave, is the default source, and a second
+        # set_title would flicker the placed name against "Fix\\n…".
+        title, state = fix_mic_status(ctx.settings, ctx.slot_title)
+        if not ctx.slot_title.strip() and not str(ctx.settings.get("device_label") or "").strip():
+            name = resolve_source(source_target(ctx.settings)) if _pulse_known() else ""
+            title = fix_mic_title("", "", _device_label("source", name, list_sources(), ctx.settings) if name else "")
+        ctx.set_state(state)
+        ctx.set_title(title)
+        if self._mark != state:
+            self._mark = state
+            ctx.set_image(_fix_mic_mark(state))
 
     def key_down(self, ctx: ActionContext) -> None:
-        if fix_microphone(ctx.settings):
-            ctx.show_ok()
-        else:
-            ctx.show_alert()
-            ctx.log("Fix Mic could not re-assert the capture device")
-        self.update_visual(ctx)
+        # pactl/pw-link run off the deck thread. A wedged Wave client must not freeze the key.
+        hub = _hub()
+        settings = dict(ctx.settings)
+
+        def work() -> None:
+            ok = fix_microphone(settings)
+
+            def finish() -> None:
+                if ok:
+                    ctx.show_ok()
+                else:
+                    ctx.show_alert()
+                    ctx.log("Fix Mic could not re-assert the capture device")
+                _LiveAction._tick_all()
+
+            hub.invoke.emit(finish)
+
+        threading.Thread(target=work, name="popstream-mic", daemon=True).start()
 
     def create_property_inspector(self, ctx: ActionContext, parent: QWidget) -> QWidget:
         return _FixMicInspector(ctx, parent)
@@ -1594,8 +2034,7 @@ class VolumeMeterAction(_LiveAction):
         paint_endpoint(ctx, "sink", mode="volume")
 
     def key_down(self, ctx: ActionContext) -> None:
-        toggle_endpoint_mute("sink", ctx.settings)
-        _LiveAction._tick_all()
+        _toggle_mute_off_deck(ctx, "sink")
 
     def create_property_inspector(self, ctx: ActionContext, parent: QWidget) -> QWidget:
         return _DeviceInspector(ctx, "sink", parent)
@@ -1825,6 +2264,22 @@ def _source_output_apps(source_name: str) -> list[str]:
     return named or apps
 
 
+def monitored_source(settings: dict[str, Any]) -> str:
+    """The source Mic Check should meter.
+
+    Programs record the default source. When that is Hush, the meter follows
+    Hush even if the key still names the raw Wave node. A missing Hush node
+    stays missing; it is not replaced with the Wave.
+    """
+    current = default_source().strip()
+    wanted = str(settings.get("device") or "").strip()
+    if current and _is_hush_source(current):
+        live = pick_live_name("source", current)
+        return live or current
+    target = wanted or current
+    return pick_live_name("source", target) if target else ""
+
+
 def _focused_app_using_mic(source_name: str, match_blob: str) -> bool:
     if not match_blob:
         return False
@@ -1839,14 +2294,21 @@ def _focused_app_using_mic(source_name: str, match_blob: str) -> bool:
     return False
 
 
-def _mic_check_image(peak: float, muted: bool, capturing: bool, size: int = 144) -> QImage:
+def _mic_check_image(
+    peak: float,
+    muted: bool,
+    capturing: bool,
+    size: int = 144,
+    *,
+    missing: bool = False,
+) -> QImage:
     image = QImage(size, size, QImage.Format.Format_ARGB32_Premultiplied)
     image.fill(QColor("#121212"))
     painter = QPainter(image)
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
     margin = size * 0.12
     bar = QRectF(margin, margin, size - 2 * margin, size - 2 * margin)
-    painter.setPen(QPen(QColor("#2a2a2a"), max(2, size // 48)))
+    painter.setPen(QPen(QColor("#6e6e6e"), max(2, size // 48)))
     painter.setBrush(QColor("#1a1a1a"))
     painter.drawRoundedRect(bar, 10, 10)
 
@@ -1867,24 +2329,40 @@ def _mic_check_image(peak: float, muted: bool, capturing: bool, size: int = 144)
                 color = QColor(C.ok if capturing else C.accent)
             painter.fillRect(rect, color)
         else:
-            painter.fillRect(rect, QColor("#2b2b2b"))
+            painter.fillRect(rect, QColor("#4a4a4a"))
 
-    painter.setPen(QColor(C.muted))
-    painter.setFont(ui_font(max(10, size // 9), QFont.Weight.Bold))
-    label = "MUTE" if muted else f"{int(level * 100)}%"
-    painter.drawText(QRectF(0, size * 0.02, size, size * 0.16), int(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter), label)
+    if missing:
+        label, color = "OFF", C.danger
+    elif muted:
+        label, color = "MUTE", C.danger
+    else:
+        label, color = f"{int(level * 100)}%", C.text
+    painter.setPen(QColor(color))
+    painter.setFont(ui_font(max(22, size // 5), QFont.Weight.Bold))
+    # Upper half, above the placed title the host draws along the bottom.
+    painter.drawText(
+        QRectF(0, size * 0.04, size, size * 0.46),
+        int(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter),
+        label,
+    )
     painter.end()
     return image
 
 
 class MicCheckAction(Action):
-    """Live mic VU bar plus focused-app label for in-game mic checks."""
+    """Live mic VU bar for the source programs are actually recording.
+
+    Press does not reassert the route. This key's device is the monitor,
+    usually hush.source, and Fix Mic rejects that name before it reads any
+    audio. Silence stays a 0% meter. OFF is only a source node that is absent.
+    """
 
     def __init__(self) -> None:
         self._ctx: ActionContext | None = None
         self._timer: QTimer | None = None
         self._sampler = _MicPeakSampler.shared()
         self._source = ""
+        self._shown: tuple[Any, ...] | None = None
 
     def will_appear(self, ctx: ActionContext) -> None:
         self._ctx = ctx
@@ -1909,60 +2387,63 @@ class MicCheckAction(Action):
         self._tick()
 
     def _resolve_source(self, ctx: ActionContext) -> str:
-        wanted = str(ctx.settings.get("device") or "").strip() or default_source()
-        return pick_live_name("source", wanted) if wanted else ""
+        return monitored_source(ctx.settings)
 
     def _tick(self) -> None:
         ctx = self._ctx
         if ctx is None:
             return
+        placed = str(ctx.slot_title or "").strip()
         _cache_state.on = True
         try:
             known = _pulse_known()
-            source = self._resolve_source(ctx) if known else ""
-            if source != self._source:
-                self._source = source
-                self._sampler.set_source(source)
-            entry = _find_device("source", source) if source else None
-            muted = endpoint_muted("source", source, entry) if source else True
-            peak = 0.0 if muted or not source else self._sampler.peak()
+            source = ""
+            missing = False
+            muted = False
+            capturing = False
+            app_label = ""
             if known:
-                app_label, match_blob = _focused_app_label()
-                capturing = bool(source) and _focused_app_using_mic(source, match_blob)
-            else:
-                app_label, capturing = "", False
+                source = self._resolve_source(ctx)
+                if source != self._source:
+                    self._source = source
+                    self._sampler.set_source(source)
+                entry = _find_device("source", source) if source else None
+                missing = not source or entry is None
+                if source and entry is not None:
+                    muted = endpoint_muted("source", source, entry)
+                # The placed title already names the key. Skip the focused-app
+                # probe so a slow hyprctl cannot delay the meter.
+                if not placed and source and not missing:
+                    try:
+                        app_label, match_blob = _focused_app_label()
+                        capturing = _focused_app_using_mic(source, match_blob)
+                    except Exception:
+                        app_label, capturing = "", False
         finally:
             _cache_state.on = False
         _schedule_refresh()
+        # Peak 0 is silence, including a record that returns zeros immediately.
+        # That is a meter reading, not a failed check.
+        peak = 0.0 if missing or muted or not source else self._sampler.peak()
         if not known:
             ctx.set_state("")
-            if ctx.slot_title.strip():
-                ctx.set_title(None)
-            else:
-                ctx.set_title("MIC")
-            ctx.set_image(None)
-            return
-        if muted:
+        elif missing or muted:
             ctx.set_state("danger")
         elif capturing and peak > 0.02:
             ctx.set_state("ok")
-        elif peak > 0.02:
+        else:
             ctx.set_state("")
+        if placed:
+            ctx.set_title(placed)
+        elif not known:
+            ctx.set_title("MIC")
         else:
-            ctx.set_state("danger" if not source else "")
-        if ctx.slot_title.strip():
-            ctx.set_title(None)
-        else:
-            suffix = "IN" if capturing else ("MUTE" if muted else "MIC")
-            ctx.set_title(f"{app_label}\n{suffix}")
-        ctx.set_image(_mic_check_image(peak, muted, capturing))
-
-    def key_down(self, ctx: ActionContext) -> None:
-        if fix_microphone(ctx.settings):
-            ctx.show_ok()
-        else:
-            ctx.show_alert()
-        self._tick()
+            suffix = "IN" if capturing else ("MUTE" if muted else ("OFF" if missing else "MIC"))
+            ctx.set_title(f"{app_label}\n{suffix}" if app_label else suffix)
+        reading = (int(peak * 100) if not missing else -1, muted, missing and known, capturing, known)
+        if self._shown != reading:
+            self._shown = reading
+            ctx.set_image(_mic_check_image(peak, muted, capturing, missing=missing and known))
 
     def create_property_inspector(self, ctx: ActionContext, parent: QWidget) -> QWidget:
         return _DeviceInspector(ctx, "source", parent)
@@ -1990,7 +2471,7 @@ class AudioPlugin(Plugin):
                 "mic-check",
                 "Mic Check",
                 "Audio",
-                "Live mic level bar for the focused app; press to Fix Mic",
+                "Live level meter for the microphone programs are recording",
                 "mic",
             ),
             ActionInfo("vol-up", "Volume Up", "Audio", "Raise output volume", "volup"),
