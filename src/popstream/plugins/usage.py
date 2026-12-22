@@ -173,7 +173,10 @@ def meter_face(snap: UsageSnapshot, mode: str = "remaining", label: str = "Cur",
     if snap.error == "Loading":
         return WindowFace(label, "…", "…")
     amount = "—" if snap.error else snap.title(mode)
-    reset = reset_face(snap.reset_at, now) if snap.reset_at is not None else ""
+    try:
+        reset = reset_face(snap.reset_at, now) if snap.reset_at is not None else ""
+    except Exception:
+        reset = ""
     return WindowFace(label, amount, reset or "—")
 
 

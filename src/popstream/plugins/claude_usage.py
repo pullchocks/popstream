@@ -12,9 +12,13 @@ Claude Desktop writes the same two windows to
 window and ``sd`` is the week, and the numbers are already percent points
 from 0 to 100, not the OAuth fraction. That file has no reset time. The local
 desktop session is sent only to Claude's own usage endpoint, which returns
-``resets_at`` for both windows. A fresh history sample still asks for that
-when it has no reset. A stale or empty file uses the same call for the
-percents as well.
+``resets_at`` for both windows. That call uses Claude Desktop's own user
+agent. A non-browser agent is answered with a Cloudflare challenge, so both
+countdowns stay blank. A fresh history sample still asks for a reset when
+it has none. A stale or empty file uses the same call for the
+percents as well. If that call fails, the newest history percents stay
+available and a missing reset stays unknown. A failed refresh does not clear
+a percent or a reset that is already known.
 """
 
 from __future__ import annotations
@@ -44,6 +48,13 @@ from popstream.ui.theme import C, fit_combo, tighten_form, ui_font
 
 USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
 USAGE_PAGE = "https://claude.ai/settings/usage"
+# Claude Desktop strips the Electron token and sends this agent to claude.ai
+# (Claude 6.28899.6 on Electron 45, Chrome 156). Cloudflare answers
+# "PopStream" with a challenge page, and the reset times never arrive.
+DESKTOP_UA = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Claude/6.28899.6 Chrome/156.0.8078.100 Safari/537.36"
+)
 # A couple of minutes is enough. The official client caches this for an hour;
 # the deck should not hit the endpoint on every key tick.
 POLL_S = 120
@@ -95,12 +106,64 @@ def _has_numbers(snap: ClaudeSnapshot) -> bool:
     return False
 
 
+def _merge_window(primary: UsageWindow | None, fallback: UsageWindow | None) -> UsageWindow | None:
+    """Keep primary's percent and reset. Fallback fills only a field left empty."""
+    if primary is None:
+        return fallback
+    if fallback is None:
+        return primary
+    if primary.used_pct is not None:
+        used = primary.used_pct
+        remaining = primary.remaining_pct if primary.remaining_pct is not None else max(0, 100 - used)
+    else:
+        used = fallback.used_pct
+        remaining = fallback.remaining_pct
+    reset_at = primary.reset_at if primary.reset_at is not None else fallback.reset_at
+    if used is None and reset_at is None:
+        return None
+    return UsageWindow(used_pct=used, remaining_pct=remaining, reset_at=reset_at)
+
+
+def _windows_have_numbers(five: UsageWindow | None, week: UsageWindow | None) -> bool:
+    return any(window is not None and window.used_pct is not None for window in (five, week))
+
+
 def apply_reading(previous: ClaudeSnapshot, incoming: ClaudeSnapshot, now: float | None = None) -> ClaudeSnapshot:
-    """Keep the last good percentages when a request fails."""
-    if incoming.keep_previous and _has_numbers(previous):
-        return previous
+    """Keep a known percent or reset when the new reading leaves that field out.
+
+    A failed refresh (``keep_previous``) fills only holes, so a stale history
+    file can paint a blank key without replacing a newer percent or countdown.
+    A reading that does include a field replaces that field and still keeps
+    the other one when the new payload omitted it.
+    """
     stamp = incoming.fetched_at or (time.time() if now is None else now)
-    return replace(incoming, keep_previous=False, fetched_at=stamp)
+    if incoming.keep_previous:
+        five = _merge_window(previous.five_hour, incoming.five_hour)
+        week = _merge_window(previous.seven_day, incoming.seven_day)
+        had = _has_numbers(previous) or _any_reset(previous)
+        when = previous.fetched_at if had and previous.fetched_at else stamp
+        error = None if _windows_have_numbers(five, week) else (incoming.error or previous.error)
+        if error == "Loading":
+            error = incoming.error
+        return ClaudeSnapshot(
+            five_hour=five,
+            seven_day=week,
+            error=error,
+            keep_previous=False,
+            fetched_at=when,
+        )
+    five = _merge_window(incoming.five_hour, previous.five_hour)
+    week = _merge_window(incoming.seven_day, previous.seven_day)
+    error = incoming.error
+    if error and error != "Loading" and _windows_have_numbers(five, week):
+        error = None
+    return ClaudeSnapshot(
+        five_hour=five,
+        seven_day=week,
+        error=error,
+        keep_previous=False,
+        fetched_at=stamp,
+    )
 
 
 def _percent_used(raw: Any) -> int | None:
@@ -115,25 +178,47 @@ def _percent_used(raw: Any) -> int | None:
 
 
 def _parse_reset(raw: Any) -> float | None:
-    if isinstance(raw, bool):
+    """Unix seconds for a reset.
+
+    Timezone-aware values stay absolute. A numeric string of seconds or
+    milliseconds is a timestamp. Anything else is unknown, not zero and not
+    already passed.
+    """
+    if isinstance(raw, datetime):
+        when = raw if raw.tzinfo is not None else raw.replace(tzinfo=timezone.utc)
+        try:
+            return when.timestamp()
+        except (OSError, OverflowError, ValueError):
+            return None
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return None
+        if re.fullmatch(r"-?\d+(?:\.\d+)?", text):
+            try:
+                raw = float(text)
+            except ValueError:
+                return None
+        else:
+            text = text.replace("Z", "+00:00")
+            try:
+                when = datetime.fromisoformat(text)
+            except ValueError:
+                return None
+            if when.tzinfo is None:
+                when = when.replace(tzinfo=timezone.utc)
+            try:
+                return when.timestamp()
+            except (OSError, OverflowError, ValueError):
+                return None
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
         return None
-    if isinstance(raw, (int, float)):
-        value = float(raw)
-        if value > 1e12:
-            value /= 1000.0
-        if value > 1e9:
-            return value
-        return None
-    if not isinstance(raw, str) or not raw.strip():
-        return None
-    text = raw.strip().replace("Z", "+00:00")
-    try:
-        when = datetime.fromisoformat(text)
-    except ValueError:
-        return None
-    if when.tzinfo is None:
-        when = when.replace(tzinfo=timezone.utc)
-    return when.timestamp()
+    value = float(raw)
+    if value > 1e12:
+        value /= 1000.0
+    if value > 1e9:
+        return value
+    return None
 
 
 def _parse_window(raw: Any) -> UsageWindow | None:
@@ -165,27 +250,38 @@ class WindowFace:
     reset: str
 
 
-def reset_face(reset_at: float | None, now: float | None = None) -> str:
-    """Countdown until reset, in the machine's local calendar.
+def reset_face(reset_at: Any, now: float | None = None) -> str:
+    """Countdown until reset, from time remaining.
 
-    A later calendar day is whole days until that day (tomorrow is 1d).
-    The reset's own calendar day is whole hours. The last hour is whole
-    minutes. A missing or passed reset is blank so the key can show a dash.
+    Twenty-four hours or more is whole days, rounded down. Less than that
+    and at least an hour is whole hours. The last hour is whole minutes,
+    held at 1m until the timestamp. A missing or passed reset is blank so
+    the key can show a dash. A value this cannot read is blank too, and
+    this does not raise, so the percent on the same key still draws.
     """
-    if reset_at is None:
+    try:
+        stamp = _parse_reset(reset_at)
+        current = time.time() if now is None else float(now)
+    except (TypeError, ValueError, OverflowError, OSError):
         return ""
-    current = time.time() if now is None else now
-    left = reset_at - current
+    if stamp is None:
+        return ""
+    left = stamp - current
     if left <= 0:
         return ""
     if left < 3600:
-        return f"{int(left // 60)}m"
-    when = datetime.fromtimestamp(reset_at)
-    today = datetime.fromtimestamp(current)
-    days = (when.date() - today.date()).days
-    if days >= 1:
-        return f"{days}d"
-    return f"{int(left // 3600)}h"
+        minutes = int(left // 60)
+        return f"{1 if minutes < 1 else minutes}m"
+    if left < 24 * 3600:
+        return f"{int(left // 3600)}h"
+    return f"{int(left // 86400)}d"
+
+
+def _safe_reset(reset_at: Any, now: float | None) -> str:
+    try:
+        return reset_face(reset_at, now)
+    except Exception:
+        return ""
 
 
 def window_face(snap: ClaudeSnapshot, window_id: str, mode: str = "remaining", now: float | None = None) -> WindowFace:
@@ -193,10 +289,15 @@ def window_face(snap: ClaudeSnapshot, window_id: str, mode: str = "remaining", n
     if snap.error == "Loading":
         return WindowFace(label, "…", "…")
     window = snap.window(window_id)
-    reset = reset_face(window.reset_at, now) if window is not None else ""
+    reset = _safe_reset(None if window is None else window.reset_at, now)
     if window is None or window.used_pct is None:
         return WindowFace(label, "—", reset or "—")
-    percent = window.remaining_pct if mode != "used" else window.used_pct
+    if mode != "used":
+        percent = window.remaining_pct
+        if percent is None:
+            percent = max(0, 100 - window.used_pct)
+    else:
+        percent = window.used_pct
     amount = "—" if percent is None else f"{max(0, percent)}%"
     return WindowFace(label, amount, reset or "—")
 
@@ -468,7 +569,9 @@ def prefer_reading(
 
     A fresh history file still supplies the percents when the session has no
     reset of its own. One known reset is copied onto that file so the other
-    window can stay on the file.
+    window can stay on the file. When the session misses, a stale file's
+    percents are returned with ``keep_previous`` so they can fill a blank key
+    without replacing a newer percent or countdown.
     """
     current = time.time() if now is None else now
     if oauth is not None and _both_meters(oauth):
@@ -480,6 +583,8 @@ def prefer_reading(
         return _with_known_resets(cache, session)
     if session is not None and _has_numbers(session):
         return session
+    if cache is not None and _has_numbers(cache):
+        return replace(cache, keep_previous=True, error=None)
     if oauth is not None and oauth.keep_previous:
         return oauth
     return ClaudeSnapshot(error="Sign in to Claude", keep_previous=True)
@@ -647,7 +752,7 @@ def _fetch_org_usage(org: str, session_key: str) -> ClaudeSnapshot | None:
         headers={
             "Accept": "application/json",
             "Cookie": f"sessionKey={session_key}",
-            "User-Agent": "PopStream",
+            "User-Agent": DESKTOP_UA,
         },
     )
     opener = urllib.request.build_opener(_NoRedirect())
